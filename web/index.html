@@ -1,0 +1,730 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Möbius Chess</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05060d; }
+  #app { position: fixed; inset: 0; }
+  canvas { display: block; }
+
+  #hud {
+    position: fixed; left: 18px; top: 14px;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    color: #eaf2ff; text-shadow: 0 1px 6px rgba(0,0,0,0.7);
+    pointer-events: none; user-select: none;
+  }
+  #turn { font-size: 26px; font-weight: 800; letter-spacing: 0.03em; }
+  #turn .dot { display:inline-block; width:14px; height:14px; border-radius:50%;
+    margin-right:9px; vertical-align:middle; box-shadow:0 0 8px rgba(255,255,255,.5); }
+  #modeBtn { pointer-events: auto; margin-top: 10px; cursor: pointer;
+    font: 600 13px system-ui; color: #eaf2ff; background: rgba(40,54,84,0.7);
+    border: 1px solid rgba(150,180,255,0.4); border-radius: 999px; padding: 6px 16px; }
+  #modeBtn:hover { background: rgba(60,80,120,0.85); }
+
+  #result {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    flex-direction: column; gap: 14px;
+    font-family: "Segoe UI", system-ui, sans-serif; color: #ffe98a;
+    text-shadow: 0 2px 24px rgba(255,210,90,0.5); opacity: 0;
+    transition: opacity 0.3s ease; pointer-events: none; text-align:center;
+  }
+  #result.show { opacity: 1; pointer-events: auto; }
+  #result .big { font-size: 56px; font-weight: 900; letter-spacing: 0.05em; }
+  #result button {
+    pointer-events: auto; font: 600 16px system-ui; color:#06223a; background:#ffe98a;
+    border:0; border-radius: 999px; padding: 10px 26px; cursor: pointer;
+  }
+
+  #loading { position: fixed; inset: 0; display: flex; align-items: center;
+    justify-content: center; font-family: system-ui, sans-serif; color: #8fa6c8;
+    font-size: 18px; letter-spacing: 0.1em; }
+</style>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="hud">
+    <div id="turn"><span class="dot"></span><span id="turnText">White to move</span></div>
+    <button id="modeBtn">Half army</button>
+  </div>
+
+  <div id="result"><div class="big" id="resultText">Checkmate</div><button id="again">Play again</button></div>
+  <div id="loading">loading…</div>
+
+  <script src="https://unpkg.com/three@0.149.0/build/three.min.js"></script>
+  <script>
+  (function () {
+    "use strict";
+
+    const TWO_PI = Math.PI * 2;
+    // Rectangular board: NL cells AROUND the loop (the march direction) and NW
+    // cells ACROSS the width. Making the loop longer than the width keeps the
+    // cells roughly square so it reads as a real checkerboard, not rings.
+    const NL = 16;               // cells around the loop
+    let NW = 8;                  // cells across the width (the back-rank lineup)
+    // Game modes cycle: "full" chess, "half" chess (one of each major piece),
+    // and "checkers". Each defines the board width it needs.
+    const ARMIES = {
+      full: { nw: 8, back: ["r", "n", "b", "q", "k", "b", "n", "r"] },
+      half: { nw: 5, back: ["r", "n", "b", "q", "k"] },
+    };
+    const MODES = ["full", "half", "checkers"];
+    const MODE_NW = { full: 8, half: 5, checkers: 8 };
+    const MODE_LABEL = { full: "Full army", half: "Half army", checkers: "Checkers" };
+    let mode = "full";
+    const COVER = 2 * NL;        // circumference of the orientable double cover
+    const RADIUS = 9.0;
+    const HALF_WIDTH = 5.0;      // band half-width (< RADIUS to avoid self-intersection)
+    const BOARD_T = 0.35;        // board slab thickness (gives the band real volume)
+
+    // ===================================================================
+    //  Möbius surface  (u = around the loop, v = across the width, in [-1,1])
+    //  x = (R + v·w·cos(u/2))·cos(u)
+    //  y = (R + v·w·cos(u/2))·sin(u)
+    //  z =      v·w·sin(u/2)            -- the u/2 term is the half-twist
+    // ===================================================================
+    function point(u, v, out) {
+      const sv = v * HALF_WIDTH, half = u * 0.5;
+      const common = RADIUS + sv * Math.cos(half);
+      out.set(common * Math.cos(u), common * Math.sin(u), sv * Math.sin(half));
+      return out;
+    }
+    const _pa = new THREE.Vector3(), _pb = new THREE.Vector3();
+    const _fwd = new THREE.Vector3(), _right = new THREE.Vector3(), _up = new THREE.Vector3();
+    function frame(u, v, pos) {
+      point(u, v, pos);
+      const du = 0.0015, dv = 0.01;
+      _fwd.copy(point(u + du, v, _pa)).sub(point(u - du, v, _pb)).normalize();
+      _right.copy(point(u, v + dv, _pa)).sub(point(u, v - dv, _pb)).normalize();
+      _up.copy(_fwd).cross(_right).normalize();
+      if (_up.lengthSq() < 1e-6) _up.set(0, 1, 0);
+    }
+    // Centre of board square (f = file along loop, r = rank across width).
+    function squareCenter(f, r) {
+      const u = (f + 0.5) / NL * TWO_PI;
+      const v = -1 + 2 * (r + 0.5) / NW;
+      const p = new THREE.Vector3();
+      frame(u, v, p);
+      return { pos: p.clone(), normal: _up.clone() };
+    }
+
+    // ===================================================================
+    //  Möbius move logic via the orientable DOUBLE COVER.
+    //  The cover is a plain cylinder: the loop coordinate F is taken mod COVER
+    //  (= 2·NL), the width R is bounded [0, NW-1]. Projecting back to the board
+    //  flips the width on the "second" sheet -- which is exactly the half-twist.
+    //  Every piece (including knights) wraps correctly with no special cases:
+    //  once around lands you on the mirrored side, twice brings you home.
+    // ===================================================================
+    function project(F, R) {
+      let Fm = ((F % COVER) + COVER) % COVER;
+      return Fm < NL ? [Fm, R] : [Fm - NL, (NW - 1) - R];
+    }
+
+    const SLIDE = {
+      r: [[1, 0], [-1, 0], [0, 1], [0, -1]],
+      b: [[1, 1], [1, -1], [-1, 1], [-1, -1]],
+      q: [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]],
+    };
+    const JUMP = {
+      n: [[1, 2], [2, 1], [-1, 2], [-2, 1], [1, -2], [2, -1], [-1, -2], [-2, -1]],
+      k: [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]],
+    };
+
+    // Checkers: men step one diagonal forward (along the loop); kings step any
+    // diagonal. Captures jump an adjacent enemy to the empty cell two diagonals
+    // away. Diagonals are walked in double-cover space so they wrap correctly
+    // through the half-twist. Per-piece forced capture: if a jump exists, only
+    // jumps are returned for that piece.
+    function checkersMoves(f, r) {
+      const pc = board[r][f];
+      if (!pc) return [];
+      const me = pc.color, king = pc.type === "k";
+      const fdir = me === "w" ? 1 : -1;
+      // Forward-only: even kings advance only toward the far side of the loop.
+      const dirs = (king
+        ? [[1, 1], [1, -1], [-1, 1], [-1, -1]]
+        : [[fdir, 1], [fdir, -1]]
+      ).filter(([dF]) => fwd(me, dF));
+      const steps = [], jumps = [];
+      for (const [dF, dR] of dirs) {
+        const R1 = r + dR;
+        if (R1 < 0 || R1 > NW - 1) continue;
+        const [f1, r1] = project(f + dF, R1);
+        const occ = board[r1][f1];
+        if (!occ) {
+          steps.push({ f: f1, r: r1, capture: false });
+        } else if (occ.color !== me) {
+          const R2 = R1 + dR;
+          if (R2 < 0 || R2 > NW - 1) continue;
+          const [f2, r2] = project(f + 2 * dF, R2);
+          if (!board[r2][f2]) jumps.push({ f: f2, r: r2, capture: true, jf: f1, jr: r1 });
+        }
+      }
+      return jumps.length ? jumps : steps;
+    }
+
+    function genMoves(f, r) {
+      if (mode === "checkers") return checkersMoves(f, r);
+      const pc = board[r][f];
+      if (!pc) return [];
+      const me = pc.color;
+      let raw;
+      if (pc.type === "p") raw = pawnMoves(f, r, me);
+      else if (JUMP[pc.type]) raw = jumpMoves(f, r, me, JUMP[pc.type]);
+      else raw = slideMoves(f, r, me, SLIDE[pc.type]);
+      // On a loop the two opposite rays overlap; keep one entry per square.
+      const seen = new Set(), out = [];
+      for (const m of raw) {
+        const k = m.r * NL + m.f;
+        if (m.f === f && m.r === r) continue;
+        if (!seen.has(k)) { seen.add(k); out.push(m); }
+      }
+      return out;
+    }
+
+    // Forward-only rule: pieces may never step BACKWARD around the loop (white
+    // advances +f, black advances -f). Pure across-the-width moves (dF === 0)
+    // stay legal. This stops a piece from taking the short way round the back
+    // and ending the game too quickly.
+    function fwd(me, dF) { return me === "w" ? dF >= 0 : dF <= 0; }
+
+    function slideMoves(f, r, me, dirs) {
+      const out = [];
+      for (const [dF, dR] of dirs) {
+        if (!fwd(me, dF)) continue;
+        let F = f + dF, R = r + dR, steps = 0;
+        while (R >= 0 && R <= NW - 1 && steps < COVER - 1) {
+          const [pf, pr] = project(F, R);
+          if (pf === f && pr === r) break;          // looped back to origin
+          const occ = board[pr][pf];
+          if (!occ) out.push({ f: pf, r: pr, capture: false });
+          else { if (occ.color !== me) out.push({ f: pf, r: pr, capture: true }); break; }
+          F += dF; R += dR; steps++;
+        }
+      }
+      return out;
+    }
+
+    function jumpMoves(f, r, me, offs) {
+      const out = [];
+      for (const [dF, dR] of offs) {
+        if (!fwd(me, dF)) continue;
+        const R = r + dR;
+        if (R < 0 || R > NW - 1) continue;
+        const [pf, pr] = project(f + dF, R);
+        if (pf === f && pr === r) continue;
+        const occ = board[pr][pf];
+        if (!occ) out.push({ f: pf, r: pr, capture: false });
+        else if (occ.color !== me) out.push({ f: pf, r: pr, capture: true });
+      }
+      return out;
+    }
+
+    function pawnMoves(f, r, me) {
+      const out = [], dir = me === "w" ? 1 : -1, start = me === "w" ? 1 : NL / 2;
+      // Forward = along the loop (wraps through the seam, flipping the width).
+      const [f1, r1] = project(f + dir, r);
+      if (!board[r1][f1]) {
+        out.push({ f: f1, r: r1, capture: false });
+        if (f === start) {
+          const [f2, r2] = project(f + 2 * dir, r);
+          if (!board[r2][f2]) out.push({ f: f2, r: r2, capture: false });
+        }
+      }
+      // Captures = one step forward along the loop, one step across the width.
+      for (const dR of [-1, 1]) {
+        const R = r + dR;
+        if (R < 0 || R > NW - 1) continue;
+        const [pf, pr] = project(f + dir, R);
+        const occ = board[pr][pf];
+        if (occ && occ.color !== me) out.push({ f: pf, r: pr, capture: true });
+      }
+      return out;
+    }
+
+    // ===================================================================
+    //  Board state
+    // ===================================================================
+    let board, turn, selected, legalTargets, gameOver, winner;
+
+    const H = NL / 2;
+    // Checkers crowning ranks: white advances +f and crowns on black's back
+    // rank; black advances -f and crowns on white's back rank.
+    const CK_W_RANKS = [0, 1, 2], CK_B_RANKS = [H, H + 1, H + 2];
+    const KING_ROW_W = H + 2, KING_ROW_B = 0;
+
+    function newGame() {
+      board = Array.from({ length: NW }, () => Array(NL).fill(null));
+      if (mode === "checkers") setupCheckers();
+      else setupChess();
+      turn = "w"; selected = null; legalTargets = []; gameOver = false; winner = null;
+    }
+    function setupChess() {
+      const back = ARMIES[mode].back;
+      // Armies line up ACROSS the strip's width and advance ALONG the loop.
+      // On a loop the two "ends" join, so the armies sit HALF A LOOP apart
+      // (white at 0/1, black at NL/2 / NL/2+1). That leaves an equal empty
+      // buffer on both sides (the seam falls in the buffer), and pawns march
+      // around the Möbius toward each other.
+      for (let r = 0; r < NW; r++) {
+        board[r][0] = { type: back[r], color: "w" };      // white back rank
+        board[r][1] = { type: "p", color: "w" };          // white pawns (front)
+        board[r][H] = { type: "p", color: "b" };          // black pawns (front)
+        board[r][H + 1] = { type: back[r], color: "b" };  // black back rank
+      }
+    }
+    function setupCheckers() {
+      // Men occupy the dark squares of three ranks per side. Type "m" = man,
+      // "k" = crowned king (moves/captures both ways around the loop).
+      for (const f of CK_W_RANKS)
+        for (let r = 0; r < NW; r++)
+          if (((f + r) & 1) === 0) board[r][f] = { type: "m", color: "w" };
+      for (const f of CK_B_RANKS)
+        for (let r = 0; r < NW; r++)
+          if (((f + r) & 1) === 0) board[r][f] = { type: "m", color: "b" };
+    }
+    newGame();
+
+    // ===================================================================
+    //  Renderer / scene
+    // ===================================================================
+    const app = document.getElementById("app");
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    app.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const BG = new THREE.Color(0x05060d);
+    scene.background = BG;
+    scene.fog = new THREE.Fog(BG, 55, 230);
+    const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.05, 500);
+
+    addStars();
+    scene.add(new THREE.HemisphereLight(0xc6d6ff, 0x202636, 1.0));
+    scene.add(new THREE.AmbientLight(0xffffff, 0.25));
+    const sun = new THREE.DirectionalLight(0xfff2e0, 1.0); sun.position.set(10, 14, 8); scene.add(sun);
+    const fill = new THREE.DirectionalLight(0x9fb6ff, 0.7); fill.position.set(-10, -6, -12); scene.add(fill);
+
+    // ---- board squares -------------------------------------------------
+    // High-contrast colors, no metalness, and a low emissive self-tint so the
+    // checker pattern stays readable even on faces turned away from the light.
+    const LIGHT = 0xe9dcc0, DARK = 0x2b4a73;
+    const squareMeshes = [];           // squareMeshes[r][f]
+    const squarePickList = [];
+    const boardGroup = new THREE.Group();
+    scene.add(boardGroup);
+
+    function buildBoardSquares() {
+      while (boardGroup.children.length) boardGroup.remove(boardGroup.children[0]);
+      squareMeshes.length = 0;
+      squarePickList.length = 0;
+      for (let r = 0; r < NW; r++) {
+        squareMeshes[r] = [];
+        for (let f = 0; f < NL; f++) {
+          const mesh = buildSquareMesh(f, r);
+          const base = ((f + r) & 1) ? LIGHT : DARK;
+          mesh.material = new THREE.MeshStandardMaterial({
+            color: base, roughness: 0.8, metalness: 0.0, side: THREE.DoubleSide,
+            emissive: base, emissiveIntensity: 0.22,
+          });
+          mesh.userData = { f, r, base };
+          squareMeshes[r][f] = mesh;
+          squarePickList.push(mesh);
+          boardGroup.add(mesh);
+        }
+      }
+    }
+    buildBoardSquares();
+
+    function buildSquareMesh(f, r) {
+      const u0 = f / NL * TWO_PI, u1 = (f + 1) / NL * TWO_PI;
+      const v0 = -1 + 2 * r / NW, v1 = -1 + 2 * (r + 1) / NW;
+      const US = 6, VS = 3, w = VS + 1, HT = BOARD_T / 2;
+      const pos = [], nor = [], idx = [];
+
+      // Sample the surface grid once, keeping each point's centre and normal so
+      // we can extrude a solid slab: a top face (+normal), a bottom face
+      // (-normal) and side walls. The opaque slab occludes pieces on the far
+      // face, so nothing bleeds through to the other side.
+      const P = [], N = [], p = new THREE.Vector3();
+      for (let i = 0; i <= US; i++) {
+        const u = u0 + (u1 - u0) * (i / US);
+        for (let j = 0; j <= VS; j++) {
+          const v = v0 + (v1 - v0) * (j / VS);
+          frame(u, v, p);
+          P.push(p.clone()); N.push(_up.clone());
+        }
+      }
+      const nGrid = (US + 1) * w;
+      for (let k = 0; k < nGrid; k++) {                       // top vertices
+        const a = P[k], n = N[k];
+        pos.push(a.x + n.x * HT, a.y + n.y * HT, a.z + n.z * HT);
+        nor.push(n.x, n.y, n.z);
+      }
+      for (let k = 0; k < nGrid; k++) {                       // bottom vertices
+        const a = P[k], n = N[k];
+        pos.push(a.x - n.x * HT, a.y - n.y * HT, a.z - n.z * HT);
+        nor.push(-n.x, -n.y, -n.z);
+      }
+      for (let i = 0; i < US; i++)
+        for (let j = 0; j < VS; j++) {
+          const a = i * w + j, b = (i + 1) * w + j, c = (i + 1) * w + (j + 1), d = i * w + (j + 1);
+          idx.push(a, b, c, a, c, d);                         // top face
+          idx.push(nGrid + a, nGrid + c, nGrid + b, nGrid + a, nGrid + d, nGrid + c); // bottom (reversed)
+        }
+      // Perimeter ring of grid indices, then stitch top->bottom side walls.
+      const perim = [];
+      for (let i = 0; i <= US; i++) perim.push(i * w + 0);
+      for (let j = 1; j <= VS; j++) perim.push(US * w + j);
+      for (let i = US - 1; i >= 0; i--) perim.push(i * w + VS);
+      for (let j = VS - 1; j >= 1; j--) perim.push(0 * w + j);
+      for (let c = 0; c < perim.length; c++) {
+        const k0 = perim[c], k1 = perim[(c + 1) % perim.length];
+        idx.push(k0, nGrid + k0, nGrid + k1, k0, nGrid + k1, k1);
+      }
+
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+      g.setIndex(idx);
+      return new THREE.Mesh(g);
+    }
+
+    // ---- the single Möbius edge (one continuous glowing rim) -----------
+    // A Möbius strip has exactly ONE edge: tracing v=+1 once around and then
+    // v=-1 once around forms a single closed curve. Drawing it makes the
+    // "twisted, joined end-to-end" nature unmistakable.
+    (function addEdge() {
+      const pts = [], SAMPLES = 480, p = new THREE.Vector3();
+      for (let i = 0; i < SAMPLES; i++) {
+        const s = (i / SAMPLES) * 2;           // 0..2 (two passes round the loop)
+        const u = (s % 1) * TWO_PI;
+        const v = s < 1 ? 1 : -1;
+        pts.push(point(u, v, p).clone());
+      }
+      const curve = new THREE.CatmullRomCurve3(pts, true);
+      const tube = new THREE.TubeGeometry(curve, 720, 0.07, 10, true);
+      const mat = new THREE.MeshBasicMaterial({ color: 0x7fe9ff });
+      scene.add(new THREE.Mesh(tube, mat));
+    })();
+
+    // ---- pieces --------------------------------------------------------
+    const piecesGroup = new THREE.Group();
+    scene.add(piecesGroup);
+    const UP_Y = new THREE.Vector3(0, 1, 0);
+
+    const whiteMat = new THREE.MeshStandardMaterial({
+      color: 0xcbb489, roughness: 1.0, metalness: 0.0, emissive: 0x2c2818, emissiveIntensity: 0.1,
+    });
+    const blackMat = new THREE.MeshStandardMaterial({
+      color: 0x1a1f2b, roughness: 1.0, metalness: 0.0, emissive: 0x0d1838, emissiveIntensity: 0.42,
+    });
+
+    // Lathe-turned silhouettes (radius, height) revolved about +Y. Distinct
+    // profiles + toppers make each piece read as a real chess piece. Heights are
+    // kept modest so pieces stay tidy where the band twists.
+    const PROFILES = {
+      p: [[0,0],[0.30,0],[0.30,0.05],[0.17,0.11],[0.12,0.18],[0.18,0.23],[0.10,0.27],[0.16,0.35],[0.155,0.41],[0.085,0.46],[0,0.50]],
+      r: [[0,0],[0.32,0],[0.32,0.05],[0.20,0.11],[0.18,0.42],[0.27,0.48],[0.27,0.60],[0,0.60]],
+      n: [[0,0],[0.31,0],[0.31,0.05],[0.18,0.11],[0.14,0.20],[0.23,0.30],[0.23,0.40],[0.12,0.45],[0.20,0.52],[0.17,0.60],[0,0.64]],
+      b: [[0,0],[0.31,0],[0.31,0.05],[0.17,0.12],[0.12,0.22],[0.20,0.29],[0.10,0.33],[0.155,0.46],[0.16,0.55],[0.095,0.62],[0.12,0.68],[0,0.76]],
+      q: [[0,0],[0.33,0],[0.33,0.05],[0.18,0.13],[0.12,0.26],[0.21,0.33],[0.11,0.39],[0.14,0.54],[0.21,0.66],[0.22,0.72],[0.10,0.76],[0,0.80]],
+      k: [[0,0],[0.33,0],[0.33,0.05],[0.18,0.13],[0.12,0.26],[0.21,0.33],[0.11,0.39],[0.14,0.56],[0.21,0.70],[0.22,0.76],[0.11,0.80],[0.12,0.86],[0,0.88]],
+    };
+    const PIECE_H = { p: 0.50, r: 0.60, n: 0.64, b: 0.76, q: 0.80, k: 0.88 };
+    const PIECE_SCALE = 1.7;     // uniform scale-up for chunkier, more visible pieces
+    const bodyGeoCache = {};
+    function bodyGeo(type) {
+      if (!bodyGeoCache[type])
+        bodyGeoCache[type] = new THREE.LatheGeometry(
+          PROFILES[type].map(([x, y]) => new THREE.Vector2(x, y)), 30);
+      return bodyGeoCache[type];
+    }
+    // Toppers shared across pieces of the same type.
+    const rookCren = new THREE.BoxGeometry(0.09, 0.12, 0.09);
+    const queenBall = new THREE.SphereGeometry(0.10, 16, 12);
+    const crossV = new THREE.BoxGeometry(0.06, 0.20, 0.06);
+    const crossH = new THREE.BoxGeometry(0.17, 0.06, 0.06);
+
+    // Checkers discs: a man is a single disc with a decorative top ring; a king
+    // is two stacked discs.
+    const checkerDisc = new THREE.CylinderGeometry(0.52, 0.52, 0.18, 30);
+    const checkerRing = new THREE.CylinderGeometry(0.40, 0.40, 0.07, 30);
+    function buildChecker(pc) {
+      const mat = pc.color === "w" ? whiteMat : blackMat;
+      const g = new THREE.Group();
+      const base = new THREE.Mesh(checkerDisc, mat); base.position.y = 0.09; g.add(base);
+      if (pc.type === "k") {
+        const top = new THREE.Mesh(checkerDisc, mat); top.position.y = 0.27; g.add(top);
+        const ring = new THREE.Mesh(checkerRing, mat); ring.position.y = 0.40; g.add(ring);
+      } else {
+        const ring = new THREE.Mesh(checkerRing, mat); ring.position.y = 0.21; g.add(ring);
+      }
+      return g;
+    }
+
+    // Build a piece as a Group of meshes (body + toppers), all in the +Y frame.
+    function buildPiece(pc) {
+      const mat = pc.color === "w" ? whiteMat : blackMat;
+      const g = new THREE.Group();
+      g.add(new THREE.Mesh(bodyGeo(pc.type), mat));
+      if (pc.type === "r") {
+        for (let i = 0; i < 4; i++) {
+          const m = new THREE.Mesh(rookCren, mat);
+          const a = i * Math.PI / 2;
+          m.position.set(Math.cos(a) * 0.19, 0.62, Math.sin(a) * 0.19);
+          g.add(m);
+        }
+      } else if (pc.type === "q") {
+        const m = new THREE.Mesh(queenBall, mat); m.position.set(0, 0.84, 0); g.add(m);
+      } else if (pc.type === "k") {
+        const v = new THREE.Mesh(crossV, mat); v.position.set(0, 0.99, 0); g.add(v);
+        const h = new THREE.Mesh(crossH, mat); h.position.set(0, 0.99, 0); g.add(h);
+      }
+      return g;
+    }
+
+    function renderPieces() {
+      while (piecesGroup.children.length) piecesGroup.remove(piecesGroup.children[0]);
+      for (let r = 0; r < NW; r++)
+        for (let f = 0; f < NL; f++) {
+          const pc = board[r][f];
+          if (!pc) continue;
+          const { pos, normal } = squareCenter(f, r);
+          // Offset/orient each piece along its TRUE local surface normal so it
+          // stays glued to its own face of the band. The opaque slab board then
+          // occludes it from the other side, so pieces never bleed through.
+          const piece = mode === "checkers" ? buildChecker(pc) : buildPiece(pc);
+          piece.scale.setScalar(mode === "checkers" ? 1.0 : PIECE_SCALE);
+          piece.quaternion.setFromUnitVectors(UP_Y, normal);
+          // Seat the piece base on the slab's top face (half the board thickness).
+          piece.position.copy(pos).addScaledVector(normal, BOARD_T / 2);
+          piecesGroup.add(piece);
+        }
+    }
+    renderPieces();
+
+    // ---- highlights ----------------------------------------------------
+    function setEmissive(mesh, hex, intensity) {
+      mesh.material.emissive.setHex(hex);
+      mesh.material.emissiveIntensity = intensity;
+    }
+    // Trace the entire row that the selected piece sits on, all the way around
+    // the loop. Because of the half-twist, after one lap the row continues into
+    // its MIRROR row, so the full connected lane spans the double cover and
+    // visibly leads around the strip to the other army.
+    function rowLane(f, r) {
+      const cells = [], seen = new Set();
+      for (let s = 0; s < COVER; s++) {
+        const [pf, pr] = project(f + s, r);
+        const k = pr * NL + pf;
+        if (!seen.has(k)) { seen.add(k); cells.push([pf, pr]); }
+      }
+      return cells;
+    }
+    function updateHighlights() {
+      for (let r = 0; r < NW; r++)
+        for (let f = 0; f < NL; f++) {
+          const m = squareMeshes[r][f];
+          setEmissive(m, m.userData.base, 0.22);   // back to the square's self-tint
+        }
+      if (selected)
+        for (const [pf, pr] of rowLane(selected.f, selected.r))
+          setEmissive(squareMeshes[pr][pf], 0x1f8fb5, 0.5);   // the row leading around
+      for (const t of legalTargets)
+        setEmissive(squareMeshes[t.r][t.f], t.capture ? 0xff5a4d : 0x49d36a, 0.8);
+      if (selected) setEmissive(squareMeshes[selected.r][selected.f], 0xffcf3a, 0.95);
+    }
+
+    // ===================================================================
+    //  Interaction: click to move
+    // ===================================================================
+    const raycaster = new THREE.Raycaster();
+    const ndc = new THREE.Vector2();
+
+    function pick(ev) {
+      ndc.x = (ev.clientX / innerWidth) * 2 - 1;
+      ndc.y = -(ev.clientY / innerHeight) * 2 + 1;
+      raycaster.setFromCamera(ndc, camera);
+      const hit = raycaster.intersectObjects(squarePickList, false)[0];
+      if (hit) onSquare(hit.object.userData.f, hit.object.userData.r);
+    }
+
+    function onSquare(f, r) {
+      if (gameOver) return;
+      const pc = board[r][f];
+      if (selected) {
+        const tgt = legalTargets.find((t) => t.f === f && t.r === r);
+        if (tgt) { doMove(selected.f, selected.r, f, r); return; }
+        if (pc && pc.color === turn) { select(f, r); return; }
+        selected = null; legalTargets = []; updateHighlights(); return;
+      }
+      if (pc && pc.color === turn) select(f, r);
+    }
+    function select(f, r) {
+      selected = { f, r };
+      legalTargets = genMoves(f, r);
+      updateHighlights();
+    }
+    function doMove(ff, fr, tf, tr) {
+      if (mode === "checkers") return checkersDoMove(ff, fr, tf, tr);
+      const captured = board[tr][tf];
+      board[tr][tf] = board[fr][ff];
+      board[fr][ff] = null;
+      selected = null; legalTargets = [];
+      if (captured && captured.type === "k") { gameOver = true; winner = turn; }
+      else turn = turn === "w" ? "b" : "w";
+      renderPieces(); updateHighlights(); updateHUD();
+    }
+
+    function hasAnyMove(color) {
+      for (let r = 0; r < NW; r++)
+        for (let f = 0; f < NL; f++) {
+          const pc = board[r][f];
+          if (pc && pc.color === color && checkersMoves(f, r).length) return true;
+        }
+      return false;
+    }
+    function checkersDoMove(ff, fr, tf, tr) {
+      const move = legalTargets.find((t) => t.f === tf && t.r === tr) || {};
+      board[tr][tf] = board[fr][ff];
+      board[fr][ff] = null;
+      if (move.capture) board[move.jr][move.jf] = null;
+      const pc = board[tr][tf];
+      // Crown a man that reaches the far rank (ends the turn even mid-jump).
+      let kinged = false;
+      if (pc.type === "m") {
+        if ((pc.color === "w" && tf === KING_ROW_W) || (pc.color === "b" && tf === KING_ROW_B)) {
+          pc.type = "k"; kinged = true;
+        }
+      }
+      // Multi-jump: same piece keeps moving if more captures are available.
+      if (move.capture && !kinged) {
+        const more = checkersMoves(tf, tr).filter((m) => m.capture);
+        if (more.length) {
+          selected = { f: tf, r: tr }; legalTargets = more;
+          renderPieces(); updateHighlights(); updateHUD();
+          return;
+        }
+      }
+      selected = null; legalTargets = [];
+      turn = turn === "w" ? "b" : "w";
+      if (!hasAnyMove(turn)) { gameOver = true; winner = turn === "w" ? "b" : "w"; }
+      renderPieces(); updateHighlights(); updateHUD();
+    }
+
+    // ===================================================================
+    //  Free trackball camera: vertical drag orbits around the world X axis,
+    //  horizontal drag orbits around the world Z axis. Both the offset and the
+    //  up vector are rotated together, so there's no gimbal lock and you can
+    //  tumble the strip all the way around any axis. Wheel = zoom.
+    // ===================================================================
+    let camDist = 34;
+    const target = new THREE.Vector3(0, 0, 0);
+    const orbitOffset = new THREE.Vector3(0.71, 0.60, 0.40).normalize();
+    const orbitUp = new THREE.Vector3(0, 0, 1);
+    const WORLD_X = new THREE.Vector3(1, 0, 0);
+    const WORLD_Z = new THREE.Vector3(0, 0, 1);
+    const _q = new THREE.Quaternion(), _qz = new THREE.Quaternion();
+    let down = false, dragged = false, lastX = 0, lastY = 0;
+
+    renderer.domElement.addEventListener("pointerdown", (e) => {
+      down = true; dragged = false; lastX = e.clientX; lastY = e.clientY;
+    });
+    addEventListener("pointermove", (e) => {
+      if (!down) return;
+      const dx = e.clientX - lastX, dy = e.clientY - lastY;
+      if (Math.abs(dx) + Math.abs(dy) > 4) dragged = true;
+      _q.setFromAxisAngle(WORLD_X, dy * 0.007);    // drag up/down -> orbit about X
+      _qz.setFromAxisAngle(WORLD_Z, -dx * 0.007);  // drag left/right -> orbit about Z
+      _q.multiply(_qz);
+      orbitOffset.applyQuaternion(_q).normalize();
+      orbitUp.applyQuaternion(_q).normalize();
+      lastX = e.clientX; lastY = e.clientY;
+    });
+    addEventListener("pointerup", (e) => {
+      if (down && !dragged) pick(e);
+      down = false;
+    });
+    renderer.domElement.addEventListener("wheel", (e) => {
+      camDist = Math.max(12, Math.min(70, camDist * (1 + e.deltaY * 0.0012)));
+      e.preventDefault();
+    }, { passive: false });
+
+    function updateCamera() {
+      camera.position.copy(target).addScaledVector(orbitOffset, camDist);
+      camera.up.copy(orbitUp);
+      camera.lookAt(target);
+    }
+
+    // ===================================================================
+    //  HUD
+    // ===================================================================
+    const turnText = document.getElementById("turnText");
+    const dot = document.querySelector("#turn .dot");
+    const result = document.getElementById("result");
+    const resultText = document.getElementById("resultText");
+    document.getElementById("loading").style.display = "none";
+    document.getElementById("again").addEventListener("click", () => {
+      newGame(); renderPieces(); updateHighlights(); updateHUD();
+      result.classList.remove("show");
+    });
+
+    const modeBtn = document.getElementById("modeBtn");
+    function nextModeLabel() {
+      const next = MODES[(MODES.indexOf(mode) + 1) % MODES.length];
+      return MODE_LABEL[next];
+    }
+    function setMode(next) {
+      mode = next;
+      NW = MODE_NW[mode];
+      modeBtn.textContent = nextModeLabel();
+      buildBoardSquares();
+      newGame(); renderPieces(); updateHighlights(); updateHUD();
+      result.classList.remove("show");
+    }
+    modeBtn.textContent = nextModeLabel();
+    modeBtn.addEventListener("click", () =>
+      setMode(MODES[(MODES.indexOf(mode) + 1) % MODES.length]));
+    function updateHUD() {
+      if (gameOver) {
+        resultText.textContent = (winner === "w" ? "White" : "Black") + " wins!";
+        result.classList.add("show");
+      }
+      turnText.textContent = turn === "w" ? "White to move" : "Black to move";
+      dot.style.background = turn === "w" ? "#f3eee2" : "#222838";
+    }
+    updateHUD();
+
+    // ===================================================================
+    //  Loop + misc
+    // ===================================================================
+    function addStars() {
+      const M = 1400, p = new Float32Array(M * 3);
+      for (let i = 0; i < M; i++) {
+        const rad = 150 + Math.random() * 150, th = Math.random() * TWO_PI, ph = Math.acos(2 * Math.random() - 1);
+        p[i * 3] = rad * Math.sin(ph) * Math.cos(th);
+        p[i * 3 + 1] = rad * Math.sin(ph) * Math.sin(th);
+        p[i * 3 + 2] = rad * Math.cos(ph);
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.Float32BufferAttribute(p, 3));
+      scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x99b3ff, size: 0.7 })));
+    }
+    addEventListener("resize", () => {
+      camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+    (function tick() {
+      updateCamera();
+      renderer.render(scene, camera);
+      requestAnimationFrame(tick);
+    })();
+  })();
+  </script>
+</body>
+</html>
